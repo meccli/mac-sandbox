@@ -3,9 +3,13 @@ package sandbox
 import "strings"
 
 // Inputs from shell tags
-workspace: string @tag(workspace)
-network:   bool   @tag(network,type=bool)
-write:     bool   @tag(write,type=bool)
+workspace:   string        @tag(workspace)
+agent_home:  string        | * "" @tag(agent_home)
+network:     bool          @tag(network,type=bool)
+write:       bool          @tag(write,type=bool)
+extra_reads: string        | * "[]" @tag(extra_reads)
+
+_extra_reads_list: [ for r in strings.Split(strings.Trim(extra_reads, "[]"), ",") if strings.Trim(r, " \"") != "" { strings.Trim(r, " \"") } ]
 
 _base: """
 	(version 1)
@@ -18,6 +22,7 @@ _base: """
 	(allow process-fork)
 	(allow sysctl-read)
 	(allow mach-lookup)
+	(allow file-ioctl)
 
 	; Essential paths for dynamic loader and system libraries
 	(allow file-read*
@@ -27,14 +32,32 @@ _base: """
 		(subpath "/private/var/db/dyld")
 		(subpath "/private/etc/ssl")
 		(subpath "/private/etc/hosts")
+		(subpath "/private/var/folders")
 		(subpath "/Library/Preferences/Logging")
+		(path "/dev/tty")
+		(path "/dev/stdin")
+		(path "/dev/stdout")
+		(path "/dev/stderr")
+		(path "/dev/null")
+		(path "/dev/zero")
+		(path "/dev/random")
+		(path "/dev/urandom")
+	)
+
+	(allow file-write*
+		(path "/dev/tty")
+		(path "/dev/stdin")
+		(path "/dev/stdout")
+		(path "/dev/stderr")
+		(path "/dev/null")
+		(path "/dev/zero")
 	)
 
 	(allow file-read-metadata)
 	"""
 
 _network_rules: """
-	; Network Access
+	; Network & Security Access
 	(allow network-outbound)
 	(allow network-inbound)
 	(allow network-bind)
@@ -51,6 +74,8 @@ _network_rules: """
 		(global-name "com.apple.mDNSResponder")
 		(global-name "com.apple.SystemConfiguration.configd")
 		(global-name "com.apple.SystemConfiguration.DNSConfiguration")
+		(global-name "com.apple.SecurityServer")
+		(global-name "com.apple.quarantine")
 	)
 	"""
 
@@ -63,6 +88,9 @@ _parts: [
 	if network { _network_rules },
 	_ws_read,
 	if write { _ws_write },
+	if agent_home != "" { "(allow file-read* (subpath \"\(agent_home)\"))" },
+	if agent_home != "" && write { "(allow file-write* (subpath \"\(agent_home)\"))" },
+	for r in _extra_reads_list { "(allow file-read* (subpath \"\(r)\"))" }
 ]
 
 // Join only the parts that are not null/omitted

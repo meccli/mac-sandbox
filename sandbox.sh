@@ -10,8 +10,6 @@ usage() {
     echo "  -n                 Enable network access (CUE mode)."
     echo "  -w                 Enable write access to current workspace (CUE mode)."
     echo "  -d                 Debug mode: show the generated sandbox profile."
-    echo ""
-    echo "Note: If no -c flag is provided, the script uses 'sandbox.cue' for dynamic generation."
     exit 1
 }
 
@@ -37,28 +35,80 @@ if [ -z "$1" ]; then
     usage
 fi
 
-# Function to get absolute path
-get_abs_path() {
-    local PARENT_DIR=$(cd "$(dirname "$1")" && pwd)
-    echo "$PARENT_DIR/$(basename "$1")"
+CMD_BIN="$1"
+
+# Helper to get real absolute path (resolving symlinks)
+get_real_path() {
+    local TARGET="$1"
+    # Resolve the command if it's in PATH
+    if ! [[ "$TARGET" == /* ]] && ! [[ "$TARGET" == ./* ]]; then
+        TARGET=$(command -v "$TARGET")
+    fi
+    
+    if [ -z "$TARGET" ]; then return 1; fi
+
+    # Follow symlinks to the source
+    local SOURCE="$TARGET"
+    while [ -h "$SOURCE" ]; do
+        local DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
+        SOURCE="$(readlink "$SOURCE")"
+        [[ $SOURCE != /* ]] && SOURCE="$DIR/$SOURCE"
+    done
+    echo "$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )/$(basename "$SOURCE")"
 }
 
 # Resolve script path
-SOURCE="${BASH_SOURCE[0]:-$0}"
-while [ -h "$SOURCE" ]; do
-  DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
-  SOURCE="$(readlink "$SOURCE")"
-  [[ $SOURCE != /* ]] && SOURCE="$DIR/$SOURCE"
-done
-ABS_SCRIPT_PATH="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )/$(basename "$SOURCE")"
+ABS_SCRIPT_PATH=$(get_real_path "$0")
 ABS_SCRIPT_DIR="$(dirname "$ABS_SCRIPT_PATH")"
+
+# Dependency Discovery
+EXTRA_READS=()
+AGENT_HOME=""
+
+# 1. Resolve target command path
+REAL_CMD_PATH=$(get_real_path "$CMD_BIN")
+CMD_NAME=$(basename "$CMD_BIN")
+
+if [ -n "$REAL_CMD_PATH" ]; then
+    # Allow the directory containing the binary
+    # If it's a node/npm script, the directory often contains required libs
+    EXTRA_READS+=("$(dirname "$REAL_CMD_PATH")")
+    # Also allow the parent directory for symlinked assets (like in homebrew/nvm)
+    EXTRA_READS+=("$(dirname "$(dirname "$REAL_CMD_PATH")")")
+fi
+
+# 2. Agent-specific discovery
+case "$CMD_NAME" in
+    gemini|codex|opencode)
+        AGENT_HOME="$HOME/.$CMD_NAME"
+        ;;
+esac
+
+# 3. Resolve Node.js runtime path if applicable
+if command -v node &> /dev/null; then
+    NODE_REAL_PATH=$(get_real_path "node")
+    # Allow node root (e.g. /usr/local or ~/.nvm/versions/node/vX.Y.Z)
+    NODE_ROOT=$(dirname "$(dirname "$NODE_REAL_PATH")")
+    EXTRA_READS+=("$NODE_ROOT")
+fi
+
+# Format EXTRA_READS for CUE (comma-separated string)
+JOINED_READS=""
+for r in "${EXTRA_READS[@]}"; do
+    if [ -n "$r" ]; then
+        if [ -z "$JOINED_READS" ]; then
+            JOINED_READS="\"$r\""
+        else
+            JOINED_READS="$JOINED_READS,\"$r\""
+        fi
+    fi
+done
 
 TEMP_SB=$(mktemp -t "sandbox_XXXXXX.sb")
 trap 'rm -f "$TEMP_SB"' EXIT
 
 GEN_MODE=""
 
-# Logic for choosing between Static and Dynamic mode:
 if [ -n "$CONFIG_NAME" ]; then
     GEN_MODE="Static (-c)"
     if [ -f "./${CONFIG_NAME}.sb" ]; then
@@ -69,10 +119,9 @@ if [ -n "$CONFIG_NAME" ]; then
         echo "Error: Config '${CONFIG_NAME}.sb' not found."
         exit 1
     fi
-    ABS_CONFIG_PATH=$(get_abs_path "$RESOLVED_PATH")
     echo "(version 1)" > "$TEMP_SB"
-    grep -v "^(version 1)" "$ABS_CONFIG_PATH" >> "$TEMP_SB"
-    echo "(deny file-write* (path \"$ABS_CONFIG_PATH\"))" >> "$TEMP_SB"
+    grep -v "^(version 1)" "$RESOLVED_PATH" >> "$TEMP_SB"
+    echo "(deny file-write* (path \"$(get_real_path "$RESOLVED_PATH")\"))" >> "$TEMP_SB"
 
 elif [ -z "$CONFIG_NAME" ] && [ -f "${ABS_SCRIPT_DIR}/sandbox.cue" ]; then
     GEN_MODE="Dynamic (CUE)"
@@ -81,18 +130,18 @@ elif [ -z "$CONFIG_NAME" ] && [ -f "${ABS_SCRIPT_DIR}/sandbox.cue" ]; then
         exit 1
     fi
     
-    # Use -t for tags. Boolean strings "true"/"false" are handled by CUE.
     cue export "${ABS_SCRIPT_DIR}/sandbox.cue" \
         -t "workspace=$PWD" \
+        -t "agent_home=$AGENT_HOME" \
         -t "network=$NETWORK_ENABLED" \
         -t "write=$WRITE_ENABLED" \
+        -t "extra_reads=[$JOINED_READS]" \
         -e 'out' --out text > "$TEMP_SB" || { echo "Error generating profile with CUE"; exit 1; }
 
 elif [ -n "$SANDBOX_CONFIG_PATH" ]; then
     GEN_MODE="Static (ENV)"
-    ABS_CONFIG_PATH=$(get_abs_path "$SANDBOX_CONFIG_PATH")
     echo "(version 1)" > "$TEMP_SB"
-    grep -v "^(version 1)" "$ABS_CONFIG_PATH" >> "$TEMP_SB"
+    grep -v "^(version 1)" "$SANDBOX_CONFIG_PATH" >> "$TEMP_SB"
 else
     echo "Error: No configuration found."
     exit 1
@@ -105,9 +154,15 @@ if [ "$DEBUG_MODE" = true ]; then
     echo "------------------------------------------------"
     echo "Active Mode: $GEN_MODE"
     echo "Workspace:   $PWD"
-    echo "Network:     $NETWORK_ENABLED"
-    echo "Write:       $WRITE_ENABLED"
+    echo "Dependencies: $JOINED_READS"
     echo "------------------------------------------------"
+    echo "--- DEBUG PROFILE ---"
+    cat "$TEMP_SB"
+    echo "--------------------"
+fi
+
+exec sandbox-exec -f "$TEMP_SB" "$@"
+--------------"
     echo "--- DEBUG PROFILE ---"
     cat "$TEMP_SB"
     echo "--------------------"
