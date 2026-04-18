@@ -1,0 +1,15 @@
+(version 1)
+(deny default)
+
+;; Allow all reads
+(allow file-read*)
+(allow process-exec)
+(allow sysctl-read)
+(allow mach-lookup)
+
+;; Deny all writes (except to terminal/null)
+(deny file-write*)
+(allow file-write* (path "/dev/null"))
+(allow file-write* (subpath "/dev/fd"))
+
+;; This is a "Read Only" sandbox - if this works, we can narrow down the reads.
